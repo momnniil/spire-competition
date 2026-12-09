@@ -1,0 +1,4 @@
+# Python bytecode caches: written whenever the dashboard, satctl or the test
+# scripts run on the VM, so tracking them causes git conflicts on every sync
+__pycache__/
+*.pyc

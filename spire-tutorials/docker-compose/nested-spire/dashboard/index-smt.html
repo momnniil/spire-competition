@@ -216,8 +216,19 @@ function trustState(n) {
   const w = n.workloads[0] || {};
   if (n.banned) return {key: 'bad', label: '已封鎖（整顆衛星）', cls: 'p-bad'};
   if (w.identity_revoked) return {key: 'bad', label: '已撤銷（身分）', cls: 'p-bad'};
-  if (w.tree === 'revoked') return {key: 'bad', label: '已撤銷（僅此憑證，身分仍有效）', cls: 'p-bad'};
+  if (w.tree === 'revoked') return {key: 'bad', label: renewText(w.renew), cls: 'p-bad', renew: w.renew};
   return {key: 'ok', label: '有效', cls: 'p-ok'};
+}
+// 只撤銷單張憑證（身分仍有效）：幾秒後取得新憑證。
+// 新憑證還沒到：依這張憑證效期過半的時間＋SPIRE 的檢查間隔倒數（後端的 eta，預估的上限）。
+// 新憑證一到，標籤就回到「有效」
+function renewText(r) {
+  // 左邊欄名已經是「憑證」，紅框裡只寫「已撤銷（…）」
+  if (r && r.eta) {
+    const left = Math.ceil(r.eta - nowS());
+    return left > 0 ? `已撤銷（${fmt(left)}後取得新憑證）` : '已撤銷（即將取得新憑證）';
+  }
+  return '已撤銷（等待新憑證）';
 }
 // 連線狀態（現在聯不聯絡得到）：ok／isolated／offline
 function connState(n) {
@@ -550,7 +561,8 @@ function workloadsHtml(n) {
       <div class="muted" style="font-size:12px">workload 憑證（X.509-SVID）</div>
       <div class="path">${esc(w.spiffe_id)}</div>
       <div class="kv" style="margin-top:6px">
-        <span>憑證</span><span><span class="pill ${trust.cls}">${trust.label}</span>
+        <span>憑證</span><span><span class="pill ${trust.cls}"${trust.renew && trust.renew.eta
+          ? ` data-renew-eta="${trust.renew.eta}"` : ''}>${trust.label}</span>
           ${prefix && w.expiry ? `<span class="cd meta" data-exp="${w.expiry}" data-prefix="${prefix}"></span>` : ''}</span>
         <span>連線</span><span><span class="pill ${conn.cls}">${conn.label}</span></span>
       </div>
@@ -576,13 +588,6 @@ function agentSvidHtml(n) {
       <span>撤銷樹</span><span>${treePill(a.tree, a.why)}${a.why ? ' <span class="muted">' + esc(a.why) + '</span>' : ''}</span>
       ${a.expiry ? `<span>效期</span><span class="cd" data-exp="${a.expiry}" data-prefix="還有 "></span>` : ''}
     </div></div>`;
-}
-function matrixRow(n) {
-  const cells = Object.entries(n.mtls || {}).sort();
-  if (!cells.length) return '';
-  return `<div class="wl"><div class="muted" style="font-size:12px">最近一輪 mTLS（每 20 秒，由 ${esc(satName(n.service))} 發起）</div>
-    <div class="row" style="margin-top:4px">${cells.map(([p, r]) =>
-      `<span class="pill ${r.ok ? 'p-ok' : 'p-bad'}" title="${esc(r.reason)}">${esc(satName(p))} ${r.ok ? '✓' : '✗'}</span>`).join('')}</div></div>`;
 }
 // 部署版本（.env 的 PROFILE、TIME_SCALE、commit）：放在 leader 衛星側邊面板的一行文字
 function profileText() {
@@ -647,13 +652,16 @@ function renderPanel() {
     </div>
     <div class="row" style="margin-bottom:6px">agent ${containerPill(n.container)} satnode ${containerPill(n.satnode)} ${agentPill(n)}</div>
     ${workloadsHtml(n)}
-    ${agentSvidHtml(n)}
-    ${matrixRow(n)}`;
+    ${agentSvidHtml(n)}`;
   tick();
 }
 function tick() {
   document.querySelectorAll('[data-exp]').forEach(el => {
     el.textContent = el.dataset.prefix + fmt(+el.dataset.exp - nowS());
+  });
+  // 撤銷單張憑證後的倒數，每秒更新（新憑證到了以後頁面下一次更新就回到「有效」）
+  document.querySelectorAll('[data-renew-eta]').forEach(el => {
+    el.textContent = renewText({eta: +el.dataset.renewEta});
   });
 }
 
@@ -747,6 +755,15 @@ async function act(action, sat) {
   } finally { actBusy = false; }
 }
 
+// 過境開始時重啟 root-agent（kick）的最近一次結果：時間、已同步／已換發、憑證到期（真實時間）；失敗用警告色
+function kickText(k) {
+  if (!k || !k.at) return '';
+  const at = hhmm(new Date(k.at * 1000));
+  const exp = k.expires_at ? `，憑證到期 ${hhmm(new Date(k.expires_at * 1000))}` : '';
+  if (k.running) return `<br><span class="small">過境開始：正在重啟 root-agent 讓它與地面同步（${at}）</span>`;
+  if (k.ok) return `<br><span class="small">上次過境：${k.renewed ? '已換發' : '已同步'}（${at}）${exp}</span>`;
+  return `<br><span class="small" style="color:var(--warn)">上次過境：root-agent 未完成同步（${at}，嘗試 ${esc(k.tries)} 次）${exp}</span>`;
+}
 // 手動切斷中，或 root-server 被拔離網路（舊狀態）時，按鈕是「恢復」
 const linkNeedsRestore = () => !!S && (S.ground_link_up === 'detached' || !!(S.linksim && S.linksim.forced_cut));
 function renderLink() {
@@ -767,7 +784,7 @@ function renderLink() {
     : up === 'cut' && ls.forced_cut ? '星地鏈路（實際網路）：<b class="lk-down">已切斷</b>（手動，netem 遺失 100%），衛星改由leader衛星的中介 CA 繼續驗證身分'
     : up === 'cut' ? '星地鏈路（實際網路）：<b class="lk-down">已切斷</b>（不在可見範圍，netem 遺失 100%），衛星改由leader衛星的中介 CA 繼續驗證身分'
     : up === 'detached' ? '星地鏈路（實際網路）：<b class="lk-down">網路被拔掉（舊狀態）</b>，按「恢復星地鏈路」重新接上'
-    : '星地鏈路（實際網路）：無法判斷（找不到 root-server 容器或 ground-link 網路）') + autoTxt;
+    : '星地鏈路（實際網路）：無法判斷（找不到 root-server 容器或 ground-link 網路）') + autoTxt + kickText(ls.kick);
   const btn = document.getElementById('linkbtn');
   btn.textContent = linkNeedsRestore() ? '恢復星地鏈路' : '切斷星地鏈路';
   btn.disabled = up == null;
