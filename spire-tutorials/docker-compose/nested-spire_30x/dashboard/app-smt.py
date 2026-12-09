@@ -1216,11 +1216,11 @@ def workload_status(container_ok, banned, identity_revoked, tree, stale, silent)
 
 REVOKED_HOLD = 8   # 秒：剛撤銷的憑證至少顯示紅色這麼久（見 poll）
 REVOKE_SEEN = {}   # 已撤銷憑證的序號 -> 儀表板第一次看到它被撤銷的時間
-# 撤銷單張憑證後，同一個身分多久取得新憑證：
-# SPIRE agent 約每 5 秒檢查一次，憑證效期過半後的下一次檢查才向 nestedA-server 換發
-# （x30 實測：新憑證在上一張簽發後 10 或 15 秒到；NotBefore 只到整秒，加上登記的延遲，
-# 最晚在效期過半後約 7 秒進樹）。所以預估的上限＝效期過半的時間＋SVID_SYNC。
-SVID_SYNC = 7      # 秒
+# 撤銷單張憑證後，被撤銷那張憑證剩餘效期 > RENEW_BEFORE_EXPIRY 秒時，頁面倒數
+# 「剩餘效期 − RENEW_BEFORE_EXPIRY」；之後只顯示「即將取得新憑證」，新憑證進樹後回到「有效」。
+# 20 秒＝x30 憑證（效期 40 秒：30 秒＋NotBefore 往前推的 10 秒）效期過半的時間點，
+# SPIRE agent 要過了這一刻才會換發，所以倒數一定先歸零
+RENEW_BEFORE_EXPIRY = 20   # 秒
 RENEW_GOT = {}     # 已撤銷憑證的序號 -> (新憑證登記進樹的時間, 新憑證序號)
 
 
@@ -1339,12 +1339,11 @@ def poll():
         if recent:
             serial = max(recent)[1]
             tree, why = "revoked", revoked[serial].get("revoked_why") or "已撤銷"
-        # 已撤銷的憑證：預估幾時取得新憑證（eta，上限，頁面倒數）
+        # 已撤銷的憑證：倒數到幾時（eta＝到期時間 − RENEW_BEFORE_EXPIRY）
         renew = None
         if tree == "revoked" and wid(s) not in revoked_ids:
-            rl = revoked.get(serial) or {}
-            nb, na = ts(rl.get("not_before")), ts(rl.get("not_after"))
-            renew = {"eta": nb + (na - nb) / 2 + SVID_SYNC if nb and na else None}
+            na = ts((revoked.get(serial) or {}).get("not_after"))
+            renew = {"eta": na - RENEW_BEFORE_EXPIRY if na else None}
         ll = ts(tw.get("last_leader"))
         silent = now - ll if ll else None
         stale = age_w is None or age_w > STALE_STATUS
