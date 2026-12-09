@@ -600,7 +600,6 @@ function agentSvidHtml(n) {
     <div class="kv">
       <span>序號</span><span class="mono">${short(a.serial, 16)}</span>
       <span>撤銷樹</span><span>${treePill(a.tree, a.why)}${a.why ? ' <span class="muted">' + esc(a.why) + '</span>' : ''}</span>
-      ${a.expiry ? `<span>效期</span><span class="cd" data-exp="${a.expiry}" data-prefix="還有 "></span>` : ''}
     </div></div>`;
 }
 // 部署版本（.env 的 PROFILE、TIME_SCALE、commit）：放在 leader 衛星側邊面板的一行文字
