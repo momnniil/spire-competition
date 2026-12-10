@@ -130,6 +130,8 @@ ENV_FILE="${PARENT_DIR}/.env"
 if [ -n "$(docker compose -f "${PARENT_DIR}"/docker-compose.yaml ps -a -q 2>/dev/null)" ]; then
     OLD_PROFILE=""
     [ -f "${ENV_FILE}" ] && OLD_PROFILE="$(sed -n 's/^PROFILE=//p' "${ENV_FILE}" | tail -1)"
+    echo "containers still in this compose project:" >&2
+    docker compose -f "${PARENT_DIR}"/docker-compose.yaml ps -a --format '  {{.Name}}  {{.Status}}' >&2 || true
     die "a deployment already exists here (profile ${OLD_PROFILE:-unknown: no .env}); run scripts/clean-env.sh first, then set-env.sh ${PROFILE_NAME}"
 fi
 
