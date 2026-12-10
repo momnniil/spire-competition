@@ -90,17 +90,6 @@ table.mx{border-collapse:collapse;margin-top:6px;font-size:12px}
 .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 .panel button.safe:hover{border-color:var(--ok);color:var(--ok)}
 .rv{border-top:1px solid var(--line);padding:5px 0;font-size:12px}
-/* 確認視窗：頁面自己畫，不用瀏覽器的 confirm()（Firefox 會加上「不要再讓此網站提示」的勾選框） */
-.dlg{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center}
-.dlg.show{display:flex}
-.dlgbox{width:420px;max-width:calc(100vw - 28px);padding:16px 18px 14px;background:#fff;color:#1b2333;border-color:#d0d7e2;
-box-shadow:0 8px 28px rgba(0,0,0,.35)}
-#dlgmsg{white-space:pre-wrap;font-size:14px;line-height:1.7}
-.dlgbtns{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
-.dlgbtns button{font-size:13px;padding:5px 16px;background:#fff;color:#1b2333;border-color:#b9c3d3}
-.dlgbtns button:hover{background:#eef2f8;border-color:#8a97ad;color:#1b2333}
-.dlgbtns button.primary{background:#2f5bd3;border-color:#2f5bd3;color:#fff}
-.dlgbtns button.primary:hover{background:#2649ad;border-color:#2649ad;color:#fff}
 @media (max-width:760px){.side{top:auto;bottom:42px;max-height:45vh}.br{display:none}}
 </style>
 </head>
@@ -116,7 +105,7 @@ box-shadow:0 8px 28px rgba(0,0,0,.35)}
 <div class="ov tr">
   <div class="card linkcard">
     <button id="linkbtn">切斷星地鏈路</button>
-    <label title="照福衛八號的過境時間，用 tc netem 控制星地封包遺失（不拔網路）"><input type="checkbox" id="autolink" checked>自動照過境切換</label>
+    <label title="照福衛八號的過境時間，自動接上或切斷 root-server 的網路"><input type="checkbox" id="autolink">自動照過境切換</label>
     <button id="authbtn">服務身分驗證</button>
   </div>
   <div class="card row"><span class="muted" id="updated">載入中……</span>
@@ -130,7 +119,7 @@ box-shadow:0 8px 28px rgba(0,0,0,.35)}
     <select id="vdst" aria-label="目標服務"></select><button id="vgo">驗證</button></div>
   <div id="vlog"></div>
   <div class="sec"><b style="font-size:13px">全部互相驗證</b><button id="mgo">執行</button></div>
-  <div id="matrix"><div class="empty">每顆衛星都向其他所有衛星驗證一次<br>・列：發起連線的衛星<br>・欄：接受連線的衛星</div></div>
+  <div id="matrix"><div class="empty">每個服務都向其他所有服務驗證一次，列＝出示身分的來源，欄＝驗證的目標</div></div>
 </section>
 <aside class="ov side card" id="side">
   <div class="stop"><span>衛星資訊</span><button id="sideclose" aria-label="關閉">✕</button></div>
@@ -156,20 +145,17 @@ box-shadow:0 8px 28px rgba(0,0,0,.35)}
   <div id="events" class="dbody"></div>
 </aside>
 <div id="toast"></div>
-<div id="dlg" class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgmsg">
-  <div class="dlgbox card"><div id="dlgmsg"></div>
-    <div class="dlgbtns"><button id="dlgno">取消</button><button id="dlgyes" class="primary">確定</button></div></div>
-</div>
 <script>
 const GS = {name: '地面站', lon: 121.0, lat: 24.78};
 const MIN_EL = 10;
 const SPACING_MIN = 2;
 const SAT_OFFSETS = [-4, -3, -2, -1, 1, 2, 3];
-// 模擬時間：由後端 /api/state 的 linksim 決定（後端照它決定 netem）。正常版 scale=1；縮放版 scale=30。
-// offset＝後端時鐘 − 瀏覽器時鐘（served_at 加上往返時間的一半），VM 與 Windows 的時鐘差也一起修正
-const CFG = {scale: 1, epoch: Date.now() / 1000, offset: 0};
+// 時間版本：由後端 /api/config 決定。正常版 scale=1；縮放版 scale=30
+const CFG = {scale: 1, epoch: Date.now() / 1000};
 // 依版本算出「現在的模擬時間」：起點 + 經過的真實時間 × 倍數（正常版＝真實時間）
-const simNowMs = () => (CFG.epoch + (Date.now() / 1000 + CFG.offset - CFG.epoch) * CFG.scale) * 1000;
+const simNowMs = () => (CFG.epoch + (Date.now() / 1000 - CFG.epoch) * CFG.scale) * 1000;
+// 模擬時間 ↔ 真實時間（毫秒）
+const simToReal = ms => (CFG.epoch + (ms / 1000 - CFG.epoch) / CFG.scale) * 1000;
 const COLOR = {ok: '#97c459', warn: '#ef9f27', bad: '#e24b4a', off: '#888780', none: '#85b7eb'};
 // workload 的狀態（後端依撤銷樹 + satnode 回報判斷）：[文字, 樣式, 倒數前綴]
 const STATUS = {
@@ -185,10 +171,7 @@ const STATUS = {
 };
 const TREE = {live: ['在樹上', 'p-ok'], revoked: ['已撤銷', 'p-bad'], unregistered: ['未入樹', 'p-warn'], missing: ['不在樹上', 'p-off']};
 let S = null, offset = 0, selected = null, satrec = null, tle = null;
-// 畫面上顯示的成員衛星名稱：agentN -> 衛星N（只改顯示；送給後台的名稱、SPIFFE ID 不變）
-const satName = s => (/^agent(\d+)$/.test(String(s ?? '')) ? '衛星' + String(s).slice(5) : s);
-const satText = s => String(s ?? '').replace(/(^|[^\/\w])agent(\d+)\b/g, '$1衛星$2');  // SPIFFE 路徑裡的 /agentN/ 不改
-const esc =s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const nowS = () => Date.now() / 1000 + offset;
 const deg = Math.PI / 180;
 const observer = {longitude: GS.lon * deg, latitude: GS.lat * deg, height: 0.05};
@@ -223,27 +206,16 @@ function nodeBy(svc) { return (S && S.nodes || []).find(n => n.service === svc);
 // ===== 燈號分成兩類：填色＝身分／憑證狀態，外框＝連線狀態 =====
 const STALE_SEC = 15, SILENCE_SEC = 30;   // 和後端 STALE_STATUS、LEADER_SILENCE 相同
 
-// 身分／憑證狀態（能不能被信任）：只分「有效」與「已撤銷／封鎖」兩種。
-// 新憑證剛簽發、還沒進入撤銷樹的短暫期間（x30 下每次輪替都會出現）也顯示為有效，
-// 不另外顯示「待登記」；詳細狀態仍可在衛星資訊的狀態欄看到。
+// 身分／憑證狀態（能不能被信任）：ok／warn／bad
 function trustState(n) {
   if (!n) return {key: 'none', label: '沒有資料', cls: 'p-off'};
   const w = n.workloads[0] || {};
   if (n.banned) return {key: 'bad', label: '已封鎖（整顆衛星）', cls: 'p-bad'};
   if (w.identity_revoked) return {key: 'bad', label: '已撤銷（身分）', cls: 'p-bad'};
-  if (w.tree === 'revoked') return {key: 'bad', label: renewText(w.renew), cls: 'p-bad', renew: w.renew};
-  return {key: 'ok', label: '有效', cls: 'p-ok'};
-}
-// 只撤銷單張憑證（身分仍有效）：幾秒後取得新憑證。
-// 被撤銷那張憑證剩餘效期 > 20 秒：倒數「剩餘效期 − 20 秒」（後端的 eta）；
-// 否則只顯示「即將取得新憑證」；新憑證一到，標籤就回到「有效」
-function renewText(r) {
-  // 左邊欄名已經是「憑證」，紅框裡只寫「已撤銷（…）」
-  if (r && r.eta) {
-    const left = Math.ceil(r.eta - nowS());
-    return left > 0 ? `已撤銷（${fmt(left)}後取得新憑證）` : '已撤銷（即將取得新憑證）';
-  }
-  return '已撤銷（等待新憑證）';
+  if (w.tree === 'revoked') return {key: 'bad', label: '已撤銷（僅此憑證，身分仍有效）', cls: 'p-bad'};
+  if (w.tree === 'live') return {key: 'ok', label: '有效（在撤銷樹上）', cls: 'p-ok'};
+  if (w.tree === 'unregistered') return {key: 'warn', label: '待登記（已簽發、未進入撤銷樹）', cls: 'p-warn'};
+  return {key: 'warn', label: '待登記', cls: 'p-warn'};
 }
 // 連線狀態（現在聯不聯絡得到）：ok／isolated／offline
 function connState(n) {
@@ -266,25 +238,13 @@ function headTrustColor() {
 function headConnStyle() {
   return linkState() === 'up' ? {outline: '#5dcaa5', width: 4} : {outline: '#888780', width: 3};
 }
-// 後端現在是否可見：上一次 tick 的結果，過了 next_change 就換成改變後的狀態（不必等下一次輪詢）
-function backendVisible() {
-  const ls = S && S.linksim;
-  if (!ls || ls.visible == null) return null;
-  const t = simNowMs() / 1000;
-  return ls.next_change != null && t >= ls.next_change ? ls.next_visible : ls.visible;
-}
-// 星地鏈路狀態：net＝實際網路（後端回報 up／cut／detached），visible＝依軌道是否在地面站可見範圍
-// （畫面和後端同步時用後端算的，否則用畫面時間自己算）
+// 星地鏈路狀態：network＝實際網路（後端回報），visible＝依軌道是否在地面站可見範圍
 function linkState(d) {
   const net = S ? S.ground_link_up : null;
-  const ls = (S && S.linksim) || {};
-  if (net === 'detached') return 'cut';                  // root-server 被拔離網路（舊狀態）
-  if (ls.forced_cut && net === 'cut') return 'cut';      // 手動切斷（netem 遺失 100%）
-  const bv = backendVisible();
-  const vis = !d && clockInSync() && bv != null ? bv : (satrec ? visibleAt(d || simDate()) : false);
-  if (!vis) return 'away';                                // 不在可見範圍
-  if (net === 'cut') return 'cut';
-  return net === 'up' ? 'up' : 'unknown';                 // 在可見範圍且網路連通
+  const vis = satrec ? visibleAt(d || simDate()) : false;
+  if (net === false) return 'cut';          // 網路被切斷
+  if (!vis) return 'away';                  // 不在可見範圍
+  return net === true ? 'up' : 'unknown';   // 在可見範圍且網路連通
 }
 const cc = css => Cesium.Color.fromCssColorString(css);
 
@@ -299,19 +259,12 @@ const viewer = new Cesium.Viewer('globe', {
 viewer.scene.globe.enableLighting = true;
 viewer.camera.setView({destination: Cesium.Cartesian3.fromDegrees(121, 18, 9000000)});
 
-// 從 /api/state 讀模擬時間的倍率與起點（每次輪詢都更新，重新部署後不用重新整理頁面）
-function applyConfig(st, t0, t1) {
-  const ls = st && st.linksim;
-  if (!ls || ls.sim_epoch == null) return;
-  CFG.scale = +ls.time_scale > 0 ? +ls.time_scale : 1;
-  CFG.epoch = +ls.sim_epoch;
-  CFG.offset = (st.served_at ?? st.now) + (t1 - t0) / 2000 - t1 / 1000;
-}
 async function loadConfig() {
   try {
-    const t0 = Date.now();
-    const st = await (await fetch('/api/state')).json();
-    applyConfig(st, t0, Date.now());
+    const c = await (await fetch('/api/config')).json();
+    CFG.scale = +c.time_scale > 0 ? +c.time_scale : 1;
+    // 把後端的起點換算成瀏覽器的時鐘（兩邊時鐘可能差幾秒）
+    CFG.epoch = +c.sim_epoch - (+c.server_now - Date.now() / 1000);
   } catch (e) { /* 讀不到就用正常版 */ }
 }
 function setupClock() {
@@ -324,33 +277,18 @@ function setupClock() {
   clock.multiplier = CFG.scale;
   clock.shouldAnimate = true;
   viewer.timeline.zoomTo(clock.startTime, clock.stopTime);
-  lastSync = Date.now();
 }
 const simDate = t => Cesium.JulianDate.toDate(t || viewer.clock.currentTime);
 // 畫面時間和「應有的模擬時間」差多少秒
 const drift = () => (simDate().getTime() - simNowMs()) / 1000;
-// 畫面時鐘用 Cesium 原本的控制（時間軸、動畫轉盤）。使用者拖動時間軸、改倍速或暫停後，
-// 畫面不再代表實際網路狀態：不自動拉回，在 #modeline 提示，點「回到現在」才重新對齊
-let userMoved = false, lastSync = 0;
-viewer.timeline.addEventListener('settime', () => { userMoved = true; }, false);
-const clockInSync = () => !userMoved && viewer.clock.shouldAnimate && viewer.clock.multiplier === CFG.scale;
-const isLive = () => clockInSync();
-function syncClock(force) {
-  const clock = viewer.clock;
-  if (force) {
-    clock.currentTime = Cesium.JulianDate.fromDate(new Date(simNowMs()));
-    clock.multiplier = CFG.scale;
-    clock.shouldAnimate = true;
-    userMoved = false; lastSync = Date.now(); passCache = {key: 0};
-    return;
+const isLive = () => Math.abs(drift()) < 60 * CFG.scale;
+// 畫面時間鎖定在應有的模擬時間：分頁切到背景再回來、或拖動時間軸後，自動拉回
+function syncClock() {
+  if (Math.abs(drift()) > 2 * CFG.scale) {
+    viewer.clock.currentTime = Cesium.JulianDate.fromDate(new Date(simNowMs()));
+    passCache = {key: 0};
   }
-  if (!clockInSync()) return;
-  // 同步中：每 60 秒校正一次，誤差超過 5 秒模擬時間才調整（分頁被瀏覽器暫停後超過 60 秒就立刻校正）
-  const d = Math.abs(drift());
-  if ((Date.now() - lastSync >= 60000 && d > 5) || d > 60) {
-    clock.currentTime = Cesium.JulianDate.fromDate(new Date(simNowMs()));
-    lastSync = Date.now(); passCache = {key: 0};
-  } else if (Date.now() - lastSync >= 60000) lastSync = Date.now();
+  viewer.clock.multiplier = CFG.scale;
 }
 
 function buildScene() {
@@ -407,9 +345,9 @@ function buildScene() {
         return p ? [gsPos, p] : [];
       }, false),
       material: new Cesium.PolylineDashMaterialProperty({
-        // 紅＝網路真的不通（手動切斷、遺失 100%、root-server 被拔離）；綠＝畫面時間就是現在，網路連通；藍＝預覽中的預測連線
+        // 紅＝網路真的切斷；綠＝畫面時間就是現在，網路連通；藍＝預覽中的預測連線
         color: new Cesium.CallbackProperty(() => cc(
-          S && (S.ground_link_up === 'detached' || (S.ground_link_up === 'cut' && isLive())) ? '#e24b4a'
+          S && S.ground_link_up === false ? '#e24b4a'
             : isLive() ? '#5dcaa5' : '#85b7eb'), false),
         dashLength: 14
       })
@@ -459,7 +397,7 @@ function buildSats() {
         outlineColor: new Cesium.CallbackProperty(() => cc(connState(nodeBy(svc)).outline), false),      // 外框＝連線狀態
         outlineWidth: new Cesium.CallbackProperty(() => connState(nodeBy(svc)).width, false),
         disableDepthTestDistance: Number.POSITIVE_INFINITY},
-      label: {text: satName(svc), font: '13px sans-serif', pixelOffset: new Cesium.Cartesian2(0, -18),
+      label: {text: svc, font: '13px sans-serif', pixelOffset: new Cesium.Cartesian2(0, -18),
         fillColor: Cesium.Color.WHITE, disableDepthTestDistance: Number.POSITIVE_INFINITY, showBackground: true, backgroundColor: cc('rgba(16,28,49,0.7)')}
     });
   });
@@ -493,30 +431,8 @@ function findEdge(from, wantVisible, maxMin) {
   return null;
 }
 let passCache = {key: 0};
-// 畫面和後端同步時，過境時間以後端的 next_change 為準（後端照它決定 netem）；
-// 拖動時間軸預覽時，用畫面時間自己算
 function updatePass() {
   if (!satrec) return;
-  const ls = S && S.linksim;
-  if (ls && ls.visible != null && clockInSync()) {
-    const t = simNowMs() / 1000, d = new Date(t * 1000);
-    const el_ = document.getElementById('pass');
-    if (ls.next_change != null && t >= ls.next_change) {   // 已經過了 next_change，等下一次輪詢帶來新的
-      el_.innerHTML = backendVisible() ? '<b>leader衛星在地面站上空</b>　（更新中……）' : '<b>星地斷線中</b>　（更新中……）';
-      return;
-    }
-    if (ls.visible) {
-      const left = ls.next_change != null ? ls.next_change - t : null;
-      el_.innerHTML = `<b>leader衛星在地面站上空</b>　仰角 ${esc(ls.elevation)}°，約 ${left != null ? fmt(left) : '—'} 後離開${simLabel(d)}`;
-    } else if (ls.next_change != null) {
-      const aos = new Date(ls.next_change * 1000);
-      el_.innerHTML = `<b>星地斷線中</b>　下次過境 ${hhmm(aos)}（${fmt(ls.next_change - t)} 後），持續約 `
-        + `${ls.pass_end ? Math.round((ls.pass_end - ls.next_change) / 60) : '—'} 分鐘${simLabel(d)}`;
-    } else {
-      el_.innerHTML = '<b>星地斷線中</b>　24 小時內沒有過境';
-    }
-    return;
-  }
   const d = simDate();
   const el = elevation(d);
   const el_ = document.getElementById('pass');
@@ -552,14 +468,6 @@ function treePill(t, why) {
   const [txt, cls] = TREE[t] || ['?', 'p-off'];
   return `<span class="pill ${cls}" title="${esc(why || '')}">${txt}</span>`;
 }
-// 成員回報的 PoI 不直接採信：成員和 Leader 在同一版 root 時，與 Leader 計算的 PoI 比對
-function poiHtml(w) {
-  if (w.poi_check === 'diff') return '<span class="bad-t">與 Leader 不符</span>';
-  if (w.poi_check === 'absent') return '<span class="bad-t">無效（Leader 的樹上沒有這個憑證）</span>';
-  if (w.poi_check === 'same') return '<span class="pill p-ok">有效</span> <span style="color:#fff">（與 Leader 相同）</span>';
-  return (w.poi_valid ? '<span class="pill p-ok">有效</span>' : '<span class="bad-t">無效</span>')
-    + ' <span class="muted">（成員自己的回報，不在 Leader 目前的 root 上，無法比對）</span>';
-}
 function workloadsHtml(n) {
   const trust = trustState(n), conn = connState(n);
   return n.workloads.map(w => {
@@ -576,8 +484,7 @@ function workloadsHtml(n) {
       <div class="muted" style="font-size:12px">workload 憑證（X.509-SVID）</div>
       <div class="path">${esc(w.spiffe_id)}</div>
       <div class="kv" style="margin-top:6px">
-        <span>憑證</span><span><span class="pill ${trust.cls}"${trust.renew && trust.renew.eta
-          ? ` data-renew-eta="${trust.renew.eta}"` : ''}>${trust.label}</span>
+        <span>憑證</span><span><span class="pill ${trust.cls}">${trust.label}</span>
           ${prefix && w.expiry ? `<span class="cd meta" data-exp="${w.expiry}" data-prefix="${prefix}"></span>` : ''}</span>
         <span>連線</span><span><span class="pill ${conn.cls}">${conn.label}</span></span>
       </div>
@@ -585,7 +492,8 @@ function workloadsHtml(n) {
         <span>序號</span><span class="mono">${short(w.serial, 16)}</span>
         <span>撤銷樹</span><span>${treePill(w.tree, w.why)}${w.why ? ' <span class="muted">' + esc(w.why) + '</span>' : ''}</span>
         <span>root 版本</span><span>#${esc(w.root_seq ?? '-')}（撤銷門檻 #${esc(w.floor ?? '-')}）${S.tree && w.root_seq != null && w.root_seq < S.tree.seq ? ' <span class="pill p-warn">落後</span>' : ''}</span>
-        <span>自己的 PoI</span><span>${poiHtml(w)}</span>
+        <span>自己的 PoI</span><span>${w.poi_valid ? '<span class="ok-t">有效</span>' : '<span class="bad-t">無效</span>'}</span>
+        <span>satnode 回報</span><span>${agoTxt(w.data_age)}${w.leader_silence != null ? '・Leader 訊息 ' + agoTxt(w.leader_silence) : ''}</span>
       </div>
       ${w.note ? `<div class="meta">${esc(w.note)}</div>` : ''}
       <div class="btns">${btns.join('')}</div>
@@ -600,15 +508,15 @@ function agentSvidHtml(n) {
     <div class="kv">
       <span>序號</span><span class="mono">${short(a.serial, 16)}</span>
       <span>撤銷樹</span><span>${treePill(a.tree, a.why)}${a.why ? ' <span class="muted">' + esc(a.why) + '</span>' : ''}</span>
+      ${a.expiry ? `<span>效期</span><span class="cd" data-exp="${a.expiry}" data-prefix="還有 "></span>` : ''}
     </div></div>`;
 }
-// 部署版本（.env 的 PROFILE、TIME_SCALE、commit）：放在 leader 衛星側邊面板的一行文字
-function profileText() {
-  const p = S && S.profile, dash = (S && S.dashboard) || {};
-  const hint = dash.port_hint ? `<br><span style="color:var(--warn)">${esc(dash.port_hint)}</span>` : '';
-  if (!p) return '部署版本：<span class="bad-t">未知</span>（找不到 .env，請用 scripts/set-env.sh &lt;profile&gt; 部署）' + hint;
-  const when = p.deployed_at ? new Date(p.deployed_at).toLocaleString() : '—';
-  return `部署版本：<b>${esc(p.name)}</b>・倍率 x${esc(p.time_scale ?? '?')}・commit ${esc(p.git_commit || 'unknown')}・${esc(when)} 部署` + hint;
+function matrixRow(n) {
+  const cells = Object.entries(n.mtls || {}).sort();
+  if (!cells.length) return '';
+  return `<div class="wl"><div class="muted" style="font-size:12px">最近一輪 mTLS（每 20 秒，由 ${esc(n.service)} 發起）</div>
+    <div class="row" style="margin-top:4px">${cells.map(([p, r]) =>
+      `<span class="pill ${r.ok ? 'p-ok' : 'p-bad'}" title="${esc(r.reason)}">${esc(p)} ${r.ok ? '✓' : '✗'}</span>`).join('')}</div></div>`;
 }
 function headPanel() {
   const h = S.head || {}, t = S.tree || {}, sp = t.spire || {};
@@ -616,14 +524,13 @@ function headPanel() {
     const m = /\/nestedA\/(agent\d+)\/workload$/.exec(id);
     const sat = m ? m[1] : (S.nodes || []).find(n => n.agent_id === id)?.service;
     const isAgent = !m;
-    return `<div class="rv row" style="justify-content:space-between"><span>${esc(sat ? satName(sat) : id)}${isAgent ? ' 的 agent（衛星已封鎖）' : ' workload 身分'}</span>
+    return `<div class="rv row" style="justify-content:space-between"><span>${esc(sat || id)}${isAgent ? ' 的 agent（衛星已封鎖）' : ' workload 身分'}</span>
       ${sat ? `<button class="safe" onclick="act('${isAgent ? 'unban' : 'unrevoke'}','${esc(sat)}')">${isAgent ? '解除封鎖' : '解除撤銷'}</button>` : ''}</div>`;
   }).join('') || '<div class="empty">沒有</div>';
   const revLeaves = (t.revoked_leaves || []).slice(0, 12).map(l =>
-    `<div class="rv"><b>${esc(satText(l.who))}</b> <span class="mono">${short(l.serial)}</span><div class="muted">${esc(l.why)}</div></div>`).join('')
+    `<div class="rv"><b>${esc(l.who)}</b> <span class="mono">${short(l.serial)}</span><div class="muted">${esc(l.why)}</div></div>`).join('')
     || '<div class="empty">沒有</div>';
   return `<h2>leader衛星（中介ＣＡ・撤銷樹）</h2>
-    <div class="small" style="margin-top:4px">${profileText()}</div>
     <div class="row" style="margin:6px 0">nestedA-server ${containerPill(h['nestedA-server'])} smt-manager ${containerPill(h['smt-manager'])}</div>
     <div class="row" style="margin-bottom:6px">root-agent ${containerPill(h['root-agent'])}　星地鏈路 ${{
       cut: '<span class="pill p-warn">網路已切斷</span>', away: '<span class="pill p-warn">不在可見範圍</span>',
@@ -661,20 +568,17 @@ function renderPanel() {
       : `<button onclick="act('ban','${esc(n.service)}')">封鎖衛星</button>`;
   p.innerHTML = `
     <div class="row" style="justify-content:space-between;margin-bottom:8px">
-      <h2>${esc(satName(n.service))}</h2>${banBtn}
+      <h2>${esc(n.service)}</h2>${banBtn}
     </div>
     <div class="row" style="margin-bottom:6px">agent ${containerPill(n.container)} satnode ${containerPill(n.satnode)} ${agentPill(n)}</div>
     ${workloadsHtml(n)}
-    ${agentSvidHtml(n)}`;
+    ${agentSvidHtml(n)}
+    ${matrixRow(n)}`;
   tick();
 }
 function tick() {
   document.querySelectorAll('[data-exp]').forEach(el => {
     el.textContent = el.dataset.prefix + fmt(+el.dataset.exp - nowS());
-  });
-  // 撤銷單張憑證後的倒數，每秒更新（新憑證到了以後頁面下一次更新就回到「有效」）
-  document.querySelectorAll('[data-renew-eta]').forEach(el => {
-    el.textContent = renewText({eta: +el.dataset.renewEta});
   });
 }
 
@@ -715,12 +619,9 @@ document.getElementById('evclose').onclick = () => toggleDrawer(false);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') toggleDrawer(false); });
 async function load() {
   try {
-    const t0 = Date.now();
     const r = await fetch('/api/state');
     S = await r.json();
-    const t1 = Date.now();
-    applyConfig(S, t0, t1);
-    offset = CFG.offset;
+    offset = S.now - Date.now() / 1000;
     render();
   } catch (e) {
     document.getElementById('updated').textContent = '無法連線到儀表板後端';
@@ -739,38 +640,15 @@ function toast(msg) {
 }
 // 撤銷操作：全部由後端交給 Leader 上的撤銷程式（smt-manager 管理介面）執行
 const ACT_CONFIRM = {
-  'revoke': s => `確定要撤銷此身分？\n\n・leader衛星不再為此身份簽發新憑證\n・之後可以按「解除撤銷」恢復`,
-  'revoke-cert': s => `確定撤銷這張憑證？\n\n・憑證將從撤銷樹中移除`,
+  'revoke': s => `確定要撤銷 ${s} 的 workload 身分？\n\n・它目前的憑證立刻從撤銷樹移除，所有衛星會拒絕它\n・SPIRE 的註冊項目同時移除，不再簽發新憑證\n・之後可以按「解除撤銷」恢復`,
+  'revoke-cert': s => `確定只撤銷 ${s} 目前這一張憑證？\n\n・這張憑證立刻從撤銷樹移除\n・身分仍有效，下次換發（約 7.5 分鐘內）的新憑證會被接受`,
   'unrevoke': s => `解除 ${s} 的身分撤銷？\n\nSPIRE 會重建註冊項目，幾秒內換發新憑證並重新進入撤銷樹。`,
   'ban': s => `確定要封鎖衛星 ${s}？\n\n・它的 Agent-SVID 和 workload 憑證都會從撤銷樹撤銷\n・SPIRE 同時封鎖這個 agent，agent 程序會停止`,
   'unban': s => `解除 ${s} 的封鎖？\n\n會在 SPIRE 解除封鎖並重新啟動這顆衛星的容器（約 10–20 秒），重新認證後恢復。`
 };
-// 頁面自己的確認視窗（取代瀏覽器的 confirm()）：按「確定」或 Enter 回傳 true，「取消」、Esc、點外面回傳 false
-function askConfirm(text) {
-  const dlg = document.getElementById('dlg'), yes = document.getElementById('dlgyes'), no = document.getElementById('dlgno');
-  document.getElementById('dlgmsg').textContent = text;
-  dlg.classList.add('show');
-  yes.focus();
-  return new Promise(resolve => {
-    const done = ok => {
-      dlg.classList.remove('show');
-      yes.onclick = no.onclick = dlg.onclick = null;
-      document.removeEventListener('keydown', key, true);
-      resolve(ok);
-    };
-    const key = e => {
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
-      else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); done(document.activeElement !== no); }
-    };
-    yes.onclick = () => done(true);
-    no.onclick = () => done(false);
-    dlg.onclick = e => { if (e.target === dlg) done(false); };
-    document.addEventListener('keydown', key, true);
-  });
-}
 let actBusy = false;
 async function act(action, sat) {
-  if (actBusy || !(await askConfirm(ACT_CONFIRM[action](sat)))) return;
+  if (actBusy || !confirm(ACT_CONFIRM[action](sat))) return;
   actBusy = true;
   toast('執行中……');
   try {
@@ -778,125 +656,112 @@ async function act(action, sat) {
       body: JSON.stringify({action, sat})});
     const d = await r.json();
     toast(d.ok ? d.message : '失敗：' + (d.message || ''));
-    if (d.state) { S = d.state; render(); }  // 回應裡就是操作後的最新狀態
+    if (d.state) { S = d.state; offset = S.now - Date.now() / 1000; render(); }  // 回應裡就是操作後的最新狀態
     setTimeout(load, 1500);
   } catch (e) {
     toast('無法連線到儀表板後端');
   } finally { actBusy = false; }
 }
 
-// 過境開始時重啟 root-agent（kick）的最近一次結果：時間、已同步／已換發、憑證到期（真實時間）；失敗用警告色
-function kickText(k) {
-  if (!k || !k.at) return '';
-  const at = hhmm(new Date(k.at * 1000));
-  const exp = k.expires_at ? `，憑證到期 ${hhmm(new Date(k.expires_at * 1000))}` : '';
-  if (k.running) return `<br><span class="small">過境開始：正在重啟 root-agent 讓它與地面同步（${at}）</span>`;
-  if (k.ok) return `<br><span class="small">上次過境：${k.renewed ? '已換發' : '已同步'}（${at}）${exp}</span>`;
-  return `<br><span class="small" style="color:var(--warn)">上次過境：root-agent 未完成同步（${at}，嘗試 ${esc(k.tries)} 次）${exp}</span>`;
-}
-// 手動切斷中，或 root-server 被拔離網路（舊狀態）時，按鈕是「恢復」
-const linkNeedsRestore = () => !!S && (S.ground_link_up === 'detached' || !!(S.linksim && S.linksim.forced_cut));
 function renderLink() {
   const up = S && S.ground_link_up;
   const el = document.getElementById('linkline');
-  const ls = (S && S.linksim) || {};
-  const on = ls.mode === 'orbit';
-  const scale = ls.time_scale || 1;
-  const realIn = s => scale === 1 ? fmt(s) : `真實時間約 ${fmt(s / scale)}`;
-  const t = simNowMs() / 1000;
-  const q = ls.netem_ok && ls.delay_ms != null ? `（延遲 ${esc(ls.delay_ms)} ms ±${esc(ls.jitter_ms)}・遺失 ${esc(ls.loss_pct)}%）` : '';
-  const autoTxt = !on || ls.forced_cut || ls.next_change == null ? ''
-    : ls.visible ? `<br><span class="small">自動切換中：過境中，約 ${hhmm(new Date(ls.next_change * 1000))} 切斷（${realIn(Math.max(0, ls.next_change - t))}後）</span>`
-    : `<br><span class="small">自動切換中：下次接上 ${hhmm(new Date(ls.next_change * 1000))}（${realIn(Math.max(0, ls.next_change - t))}後）</span>`;
-  el.innerHTML = (up === 'up' ? '星地鏈路（實際網路）：<b class="lk-up">連通</b>' + q +
-      (!on && satrec && !visibleAt(simDate())
+  const al = (S && S.auto_link) || {};
+  const autoTxt = !al.on ? ''
+    : al.in_pass ? `<br><span class="small">自動切換中：過境中，約 ${hhmm(new Date(al.pass_end * 1000))} 切斷</span>`
+    : al.next_pass ? `<br><span class="small">自動切換中：下次接上 ${hhmm(new Date(al.next_pass[0] * 1000))}（真實時間）</span>`
+    : '<br><span class="small" style="color:var(--warn)">自動切換中，但沒有過境時間表</span>';
+  el.innerHTML = (up === true ? '星地鏈路（實際網路）：<b class="lk-up">連通</b>' +
+      (!al.on && satrec && !visibleAt(simDate())
         ? '<br><span class="small">leader 衛星目前不在可見範圍；勾選「自動照過境切換」可讓網路照過境真的斷線</span>' : '')
-    : up === 'cut' && ls.forced_cut ? '星地鏈路（實際網路）：<b class="lk-down">已切斷</b>（手動，netem 遺失 100%），衛星改由leader衛星的中介 CA 繼續驗證身分'
-    : up === 'cut' ? '星地鏈路（實際網路）：<b class="lk-down">已切斷</b>（不在可見範圍，netem 遺失 100%），衛星改由leader衛星的中介 CA 繼續驗證身分'
-    : up === 'detached' ? '星地鏈路（實際網路）：<b class="lk-down">網路被拔掉（舊狀態）</b>，按「恢復星地鏈路」重新接上'
-    : '星地鏈路（實際網路）：無法判斷（找不到 root-server 容器或 ground-link 網路）') + autoTxt + kickText(ls.kick);
+    : up === false ? '星地鏈路（實際網路）：<b class="lk-down">已切斷</b>，衛星改由leader衛星的中介 CA 繼續驗證身分'
+    : '星地鏈路（實際網路）：無法判斷（找不到 root-server 容器或 ground-link 網路）') + autoTxt;
   const btn = document.getElementById('linkbtn');
-  btn.textContent = linkNeedsRestore() ? '恢復星地鏈路' : '切斷星地鏈路';
-  btn.disabled = up == null;
+  btn.textContent = up === false ? '恢復星地鏈路' : '切斷星地鏈路';
+  btn.disabled = up == null || !!al.on;
   const cb = document.getElementById('autolink');
-  if (!autoBusy && ls.mode) cb.checked = on;
+  if (!autoBusy) cb.checked = !!al.on;
 }
-// 左上角的提示（#modeline）：畫面時間不同步 > Leader 停擺／自動恢復 > 縮放版的倍數說明
-function recoveryText() {
-  const h = (S && S.head) || {}, r = h.recovery || {}, ls = (S && S.linksim) || {};
-  if (r.running) return `正在自動恢復 Leader（satctl recover-leader，${agoTxt(nowS() - r.started)}開始）……`;
-  const last = r.finished ? `上次自動恢復 ${agoTxt(nowS() - r.finished)}：${r.ok ? '成功' : '失敗'}${r.message ? '（' + esc(r.message) + '）' : ''}` : '';
-  if (!h.leader_down) return '';
-  const how = r.waiting ? esc(r.waiting)
-    : ls.mode === 'orbit' && !ls.forced_cut ? '星地鏈路可通時（下次過境）會自動執行 satctl recover-leader'
-    : '自動照過境切換關閉或手動切斷中，不會自動恢復；按「恢復星地鏈路」或手動執行 satctl recover-leader';
-  return `Leader 停擺：${how}${last ? '。' + last : ''}`;
-}
+// 左上角的版本說明：正常版不顯示；縮放版顯示倍數
 function renderMode() {
-  syncClock(false);
+  syncClock();
   const el = document.getElementById('modeline');
-  if (!clockInSync()) {
-    el.className = 'demo';
-    el.innerHTML = `畫面時間與鏈路模擬不同步，網路依後端模擬時間 ${hhmm(new Date(simNowMs()))} 運作` +
-      `（<a href="#" id="resync" style="color:inherit">回到現在</a>）`;
-    return;
-  }
-  const rec = recoveryText();
-  if (rec) { el.className = 'demo'; el.innerHTML = rec; return; }
   if (CFG.scale === 1) { el.className = ''; el.innerHTML = ''; return; }
   el.className = 'preview';
   el.innerHTML = `縮放模擬：真實 1 秒＝模擬 ${CFG.scale} 秒。軌道、過境與憑證效期都以 ${CFG.scale} 倍速運作；` +
     `系統本身的處理時間（mTLS、PoI 驗證、網路）仍是真實速度。`;
 }
-document.getElementById('modeline').onclick = e => {
-  if (e.target.id !== 'resync') return;
-  e.preventDefault();
-  syncClock(true);
-  renderMode();
-};
 
-// ===== 自動照過境切換：後端依軌道（模擬時間）用 tc netem 控制星地封包遺失 =====
+// ===== 星地鏈路自動切換：網頁用 TLE 算過境時間表，交給後端照表切換 =====
 let autoBusy = false;
 document.getElementById('autolink').onchange = async e => {
   const on = e.target.checked;
-  if (!on && !(await askConfirm('關閉後星地鏈路會一直保持暢通，不再模擬過境。確定要關閉？'))) {
-    e.target.checked = true; return;
+  if (on && !confirm('開啟自動切換？\n\n網路會照福衛八號的過境時間接上或切斷，大部分時間星地鏈路會是斷線的。')) {
+    e.target.checked = false; return;
   }
   autoBusy = true;
   try {
-    const r = await fetch('/api/linksim', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({mode: on ? 'orbit' : 'off'})});
+    if (on) await sendPasses();
+    const r = await fetch('/api/autolink', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({on})});
     const d = await r.json();
-    toast(d.ok ? (on ? '已開啟自動切換：星地鏈路照過境時間通或不通' : '已關閉自動切換，星地鏈路保持暢通') : '失敗：' + (d.message || ''));
+    toast(d.ok ? (on ? '已開啟自動切換：網路會照過境時間切換' : '已關閉自動切換，改為手動') : '失敗：' + (d.message || ''));
   } catch (err) {
     toast('無法連線到儀表板後端');
   } finally { autoBusy = false; setTimeout(load, 500); }
 };
-let linkBusy = false;
-async function setLink(up) {
+// 算出未來的過境時間（模擬時間），再換成真實時間送給後端
+function computePasses() {
+  if (!satrec) return [];
+  const realHours = CFG.scale === 1 ? 24 : 6;
+  const startSim = simNowMs(), endSim = startSim + realHours * 3600000 * CFG.scale;
+  const passes = [];
+  let t = new Date(startSim);
+  if (visibleAt(t)) {                       // 現在就在過境中
+    const los = findEdge(t, false, 30);
+    if (los) { passes.push([startSim, los.getTime()]); t = los; }
+  }
+  while (t.getTime() < endSim) {
+    const aos = findEdge(t, true, (endSim - t.getTime()) / 60000);
+    if (!aos) break;
+    const los = findEdge(aos, false, 30);
+    if (!los) break;
+    passes.push([aos.getTime(), los.getTime()]);
+    t = los;
+  }
+  return passes.map(([a, b]) => [simToReal(a) / 1000, simToReal(b) / 1000]);
+}
+async function sendPasses() {
+  const passes = computePasses();
+  if (!passes.length) return;
+  await fetch('/api/passes', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({passes})});
+}
+let linkBusy = false, linkLast = 0;
+async function setLink(up, auto) {
   if (linkBusy) return;
-  linkBusy = true;
+  linkBusy = true; linkLast = Date.now();
   try {
     const r = await fetch('/api/groundlink', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({up})});
+      body: JSON.stringify({up, auto: !!auto})});
     const d = await r.json();
-    toast(d.ok ? d.message : '失敗：' + (d.message || ''));
-    await load();
-  } catch (e) {
-    toast('無法連線到儀表板後端');
+    if (!d.ok) toast('失敗：' + (d.message || ''));
+    else if (S) S.ground_link_up = up;
+    renderLink();
+    setTimeout(load, 1500);
   } finally { linkBusy = false; }
 }
-document.getElementById('linkbtn').onclick = async () => {
+document.getElementById('linkbtn').onclick = () => {
   if (!S || S.ground_link_up == null) return;
-  const up = linkNeedsRestore();
-  if (!up && !(await askConfirm('確定要切斷星地鏈路？\n星地封包遺失率會設成 100%（tc netem），地面與太空之間無法連線；root-server 仍留在網路上。'))) return;
-  setLink(up);
+  const up = !S.ground_link_up;
+  if (!up && !confirm('確定要切斷星地鏈路？\nroot-server 會從 ground-link 網路拔除，地面與太空之間無法連線。')) return;
+  setLink(up, false);
 };
 const wById = id => (S && S.workloads || []).find(w => w.id === id);
 function wLabel(w) {
   if (!w) return '?';
   const many = (S.workloads || []).filter(x => x.service === w.service).length > 1;
-  const name = w.service === 'nestedA-agent' ? 'leader衛星' : satName(w.service);
+  const name = w.service === 'nestedA-agent' ? 'leader衛星' : w.service;
   return many ? `${name}${w.path.slice(w.path.lastIndexOf('/'))}` : name;
 }
 let wKey = '';
@@ -912,7 +777,7 @@ function renderSelects() {
     else if (ws[idx]) sel.value = ws[Math.min(idx, ws.length - 1)].id;
   }
 }
-const linkText = up => up === 'up' ? '星地鏈路連線中' : up === 'cut' || up === 'detached' ? '<b class="bad-t">星地鏈路已切斷</b>' : '星地鏈路未知';
+const linkText = up => up === true ? '星地鏈路連線中' : up === false ? '<b class="bad-t">星地鏈路已切斷</b>' : '星地鏈路未知';
 function renderVerify() {
   const log = (S && S.verify_log) || [];
   document.getElementById('vlog').innerHTML = log.length ? log.slice(0, 5).map(r => `<div class="vres">
@@ -940,7 +805,7 @@ function renderMatrix() {
     <div class="small">${new Date(m.t * 1000).toLocaleTimeString()} 測試・${linkText(m.ground_up)}・
       結果 <b class="${ok === all ? 'ok-t' : 'bad-t'}">${ok}/${all} 組成功</b></div>
     <table class="mx">${head}${rows}</table>
-    <div class="small" style="margin-top:4px">・列：發起連線的衛星<br>・欄：接受連線的衛星<br>滑鼠移到 ✗ 上可看原因</div>`;
+    <div class="small" style="margin-top:4px">列＝出示身分的來源，欄＝驗證的目標；滑鼠移到 ✗ 上可看原因</div>`;
 }
 function entityFor(w) {
   return w && viewer.entities.getById(w.service === 'nestedA-agent' ? 'nestedA-agent' : w.service);
@@ -1020,6 +885,8 @@ document.addEventListener('keydown', e => {
   await load();
   updatePass();
   renderMode();
+  sendPasses().catch(() => {});                       // 一開頁面就把過境時間表交給後端
+  setInterval(() => sendPasses().catch(() => {}), 600000);   // 之後每 10 分鐘更新一次
   setInterval(load, 2000);
   setInterval(tick, 1000);
   setInterval(updatePass, 1000);
