@@ -1705,6 +1705,10 @@ class Handler(BaseHTTPRequestHandler):
             # root-server 不在 ground_link 上（舊狀態）時，恢復會把它接回去：唯一的 docker network 操作，只接不拔
             up = bool(data.get("up"))
             msgs = []
+            # 手動切斷只在 1 倍速（real）部署提供（頁面也只在 1 倍速顯示按鈕）；恢復不限，
+            # 讓之前切斷的鏈路一定接得回來
+            if not up and sim_clock()[0] != 1:
+                return self._json(200, {"ok": False, "message": "手動切斷星地鏈路只在 1 倍速（real）部署提供"})
             if up and root_server_attached() is False:
                 ok, msg = reconnect_root_server()
                 if not ok:
