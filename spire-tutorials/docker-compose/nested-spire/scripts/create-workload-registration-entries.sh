@@ -41,9 +41,18 @@ check-entry-is-propagated() {
 }
 
 
-# Workload X509-SVID lifetime: 15 min, rotated by the agent at about half
-# (7.5 min) (project assumption, report section 4.3). Override in seconds.
-WORKLOAD_SVID_TTL=${WORKLOAD_SVID_TTL:-900}
+# Workload X509-SVID lifetime in seconds, from the profile (real 900 = 15 min,
+# x30 30 s): passed by set-env.sh <profile>; when this script runs on its own,
+# taken from the .env of the running deployment. No default: the wrong
+# lifetime must not be used silently.
+if [ -z "${WORKLOAD_SVID_TTL:-}" ] && [ -f "${PARENT_DIR}/.env" ]; then
+  WORKLOAD_SVID_TTL="$(sed -n 's/^WORKLOAD_SVID_TTL=//p' "${PARENT_DIR}/.env" | tail -1)"
+fi
+if [ -z "${WORKLOAD_SVID_TTL:-}" ]; then
+  echo "${red}WORKLOAD_SVID_TTL is not set and ${PARENT_DIR}/.env has none: run scripts/set-env.sh <profile>${norm}" >&2
+  exit 1
+fi
+log "workload X509-SVID TTL ${WORKLOAD_SVID_TTL}s"
 
 # Workload for nestedA deployment (7 agents)
 for n in 1 2 3 4 5 6 7; do

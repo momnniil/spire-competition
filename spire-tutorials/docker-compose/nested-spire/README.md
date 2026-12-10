@@ -123,10 +123,56 @@ The other point to highlight is the `-downstream` option. This option, when set,
 
 Use the `set-env.sh` script to run all the services that make up the scenario. The script starts the `root`, `nestedA`, and `nestedB` services with the configuration options described earlier.
 
-Ensure that the current working directory is `.../spire-tutorials/docker-compose/nested-spire` and run:
+Ensure that the current working directory is `.../spire-tutorials/docker-compose/nested-spire` and run (the argument is the certificate lifetime profile, see below):
 
 ```console
-    bash scripts/set-env.sh
+    bash scripts/set-env.sh x30
+```
+
+### 憑證效期設定檔（profile）
+
+同一份程式可以部署成兩種版本，差別只在憑證效期與時間倍速。部署時一定要指定 profile（不帶參數會列出可用的 profile 並結束，不會套用預設值）：
+
+```console
+    bash scripts/set-env.sh x30     # 實驗尺度：專題報告 §4.2 表 1（實際 1 小時 = 實驗 2 分鐘）
+    bash scripts/set-env.sh real    # 原速：專題報告 §3.2 的設計值
+```
+
+| 變數 | 意義 | `real` | `x30` |
+|---|---|---|---|
+| `ROOT_CA_TTL` | 根 CA 效期（root-server `ca_ttl`） | `168h` | `336m` |
+| `ROOT_AGENT_TTL` | root-agent（Leader 對地）的 Agent-SVID 效期（root-server `agent_ttl`） | `48h` | `96m` |
+| `NESTED_CA_TTL` | nestedA 要求的中介 CA 效期（nestedA `ca_ttl`） | `48h` | `96m` |
+| `INTERMEDIATE_TTL` | 中介 CA 實際效期（秒，downstream entry 的 `-x509SVIDTTL`） | `172800` | `5760` |
+| `WORKLOAD_SVID_TTL` | 成員 Workload SVID 效期（秒） | `900` | `30` |
+| `NESTED_AGENT_TTL` | 成員 agent 的 Agent-SVID 效期（nestedA-server `agent_ttl`；報告沒有規定，以 SPIRE 預設 1 小時為設計值） | `1h` | `2m` |
+| `KEEPER_PROTECT` | root-ca-keeper 的 `-protect`（等於 `ROOT_AGENT_TTL`） | `48h` | `96m` |
+| `TIME_SCALE` | 時間倍速（儀表板預設倍速、實驗腳本） | `1` | `30` |
+
+- 數值在 `profiles/real.env`、`profiles/x30.env`。`set-env.sh` 會檢查 `INTERMEDIATE_TTL` 與 `NESTED_CA_TTL`、`KEEPER_PROTECT` 與 `ROOT_AGENT_TTL` 是否代表相同時間，不一致就中止。
+- `root/server/server.conf`、`nestedA/server/server.conf` 由同目錄的 `server.conf.tmpl` 產生（不進 git），要改設定請改 `.tmpl`。
+- 部署時會寫出 `.env`（docker compose 自動讀取），記錄 `PROFILE`、`DEPLOYED_AT`、`GIT_COMMIT` 與各個效期，也就是「目前執行中的版本」。儀表板與 `test-revocation.py`、`check-smt.sh` 會顯示／記錄它。
+- 協定計時器（satnode 的 heartbeat、`-max-leader-silence`、root-ca-keeper 的 `-every`、SPIRE agent 的同步間隔）不屬於 profile，不隨時間尺度縮放。
+
+**換版、重新部署**：先清除，再部署。只要還有任何部署的容器存在（不論 profile、同一個 profile 重跑、或舊版 set-env.sh 部署而沒有 `.env`），`set-env.sh` 都會擋下，避免新舊憑證混在一起：
+
+```console
+    bash scripts/clean-env.sh       # .env 會改名成 .env.last，保留上一次部署的紀錄
+    bash scripts/set-env.sh real
+```
+
+同一台 VM 一次只能跑一套；要同時比較兩個 profile，請用兩台 VM。
+
+**root-agent 的入口程式改成 `agent-supervisor`（2026-12-08）**：網路不變（root-agent 連著
+ground_link 與 space_net，`nestedA-server`、`smt-manager` 仍用 `network_mode: "service:root-agent"`）。
+`sat-revocation/cmd/agent-supervisor` 在 root-agent 容器裡執行 spire-agent：spire-agent 結束時
+30 秒後在同一個容器裡重新啟動；儀表板在每次過境開始時送 `SIGUSR1`（`docker kill -s USR1`），
+只重啟 spire-agent，讓它立刻和 root-server 同步。容器不重啟，另外兩個就不會失去網路。
+**這之前部署的系統要重新部署**才會改用：
+
+```console
+    bash scripts/clean-env.sh
+    bash scripts/set-env.sh x30      # 或 real
 ```
 
 Once the script is completed, in another terminal run the following command to review the logs from all the services:

@@ -5,6 +5,21 @@ set -e
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PARENT_DIR="$(dirname "$DIR")"
 
+# ---- certificate lifetime profile (profiles/<name>.env) ---------------------
+# Usage: ./scripts/set-env.sh <profile>   e.g. x30 (experiment scale) or real.
+# No default on purpose: deploying the wrong lifetimes must not go unnoticed.
+PROFILES_DIR="${PARENT_DIR}/profiles"
+PROFILE_NAME="${1:-}"
+if [ -z "${PROFILE_NAME}" ] || [ ! -f "${PROFILES_DIR}/${PROFILE_NAME}.env" ]; then
+    [ -n "${PROFILE_NAME}" ] && echo "unknown profile: ${PROFILE_NAME}" >&2
+    echo "usage: $0 <profile>" >&2
+    echo "available profiles (${PROFILES_DIR}):" >&2
+    for f in "${PROFILES_DIR}"/*.env; do
+        [ -e "$f" ] && echo "  $(basename "$f" .env)" >&2
+    done
+    exit 2
+fi
+
 # only one set-env.sh / clean-env.sh at a time: two concurrent runs regenerate
 # the certificates under each other and root-agent attestation fails
 exec 9>"${PARENT_DIR}/.env.lock"
@@ -72,13 +87,93 @@ check-server-is-ready() {
   exit 1
 }
 
+die() {
+    echo "${red}$*${norm}" >&2
+    exit 1
+}
+
+# duration ("168h", "96m", "30s" or plain seconds) -> seconds
+seconds() {
+    case "$1" in
+        *h) echo $(( ${1%h} * 3600 )) ;;
+        *m) echo $(( ${1%m} * 60 )) ;;
+        *s) echo $(( ${1%s} )) ;;
+        *)  echo $(( $1 )) ;;
+    esac
+}
+
+PROFILE_VARS="ROOT_CA_TTL ROOT_AGENT_TTL NESTED_CA_TTL INTERMEDIATE_TTL WORKLOAD_SVID_TTL NESTED_AGENT_TTL KEEPER_PROTECT TIME_SCALE"
+
+# load the profile: every variable is exported (docker compose and
+# create-workload-registration-entries.sh read them from the environment)
+set -a
+# shellcheck source=/dev/null
+source "${PROFILES_DIR}/${PROFILE_NAME}.env"
+set +a
+for v in ${PROFILE_VARS}; do
+    [ -n "${!v:-}" ] || die "profile ${PROFILE_NAME}: ${v} is not set"
+    [[ "${!v}" =~ ^[0-9]+[hms]?$ ]] || die "profile ${PROFILE_NAME}: ${v}=${!v} is not a duration (number + h/m/s)"
+done
+# the two settings of the intermediate CA, and root-agent's lifetime and the
+# keeper's protection, must describe the same time
+[ "$(seconds "${INTERMEDIATE_TTL}")" -eq "$(seconds "${NESTED_CA_TTL}")" ] ||
+    die "profile ${PROFILE_NAME}: INTERMEDIATE_TTL=${INTERMEDIATE_TTL}s and NESTED_CA_TTL=${NESTED_CA_TTL} differ"
+[ "$(seconds "${KEEPER_PROTECT}")" -eq "$(seconds "${ROOT_AGENT_TTL}")" ] ||
+    die "profile ${PROFILE_NAME}: KEEPER_PROTECT=${KEEPER_PROTECT} and ROOT_AGENT_TTL=${ROOT_AGENT_TTL} differ"
+
+# guard: never deploy over an existing deployment, whatever its profile and
+# even without a .env (e.g. one started by an older set-env.sh): new
+# certificates on top of running containers would mix old and new ones and
+# make the experiment results meaningless. KEEPER_PROTECT is set (from the
+# profile) so compose itself does not fail on the missing .env.
+ENV_FILE="${PARENT_DIR}/.env"
+if [ -n "$(docker compose -f "${PARENT_DIR}"/docker-compose.yaml ps -a -q 2>/dev/null)" ]; then
+    OLD_PROFILE=""
+    [ -f "${ENV_FILE}" ] && OLD_PROFILE="$(sed -n 's/^PROFILE=//p' "${ENV_FILE}" | tail -1)"
+    die "a deployment already exists here (profile ${OLD_PROFILE:-unknown: no .env}); run scripts/clean-env.sh first, then set-env.sh ${PROFILE_NAME}"
+fi
+
+# .env: read by docker compose automatically, and the record of what is
+# deployed (profile, when, which commit)
+{
+    echo "# written by scripts/set-env.sh ${PROFILE_NAME}: the deployment currently running here"
+    for v in ${PROFILE_VARS}; do echo "${v}=${!v}"; done
+    echo "PROFILE=${PROFILE_NAME}"
+    echo "DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "GIT_COMMIT=$(git -C "${PARENT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+} > "${ENV_FILE}"
+
+# server.conf from the templates (sed, not envsubst: gettext may be missing)
+render() {
+    local tmpl="$1" out="$2" args=() v
+    shift 2
+    for v in "$@"; do args+=(-e "s|\\\${${v}}|${!v}|g"); done
+    sed "${args[@]}" "${tmpl}" > "${out}"
+    if grep -q '\${' "${out}"; then
+        die "${out}: unreplaced placeholder: $(grep -o '\${[A-Za-z_]*}' "${out}" | sort -u | tr '\n' ' ')"
+    fi
+}
+render "${PARENT_DIR}"/root/server/server.conf.tmpl "${PARENT_DIR}"/root/server/server.conf ROOT_CA_TTL ROOT_AGENT_TTL
+render "${PARENT_DIR}"/nestedA/server/server.conf.tmpl "${PARENT_DIR}"/nestedA/server/server.conf NESTED_CA_TTL NESTED_AGENT_TTL
+log "profile ${PROFILE_NAME}: server.conf written from the templates, .env recorded"
+
 # create a shared folder for root agent socket to be accessed by nestedA and nestedB servers
 mkdir -p "${PARENT_DIR}"/sharedRootSocket
 
 
+# Static Go binaries mounted into the containers. Built first: root-agent's
+# entrypoint is agent-supervisor (runs spire-agent inside the container).
+SAT_DIR="$(cd "${PARENT_DIR}/../../.." && pwd)/sat-revocation"
+log "Building SMT revocation binaries (${SAT_DIR})"
+( cd "${SAT_DIR}" && CGO_ENABLED=0 go build -o bin/ ./cmd/smt-manager ./cmd/satnode ./cmd/root-ca-keeper ./cmd/agent-supervisor )
+
 # Starts root SPIRE deployment
 log "Generate certificates for the root SPIRE deployment"
 setup "${PARENT_DIR}"/root/server "${PARENT_DIR}"/root/agent
+
+# root-server admin socket, shared with root-ca-keeper (written by the server's uid 1000)
+mkdir -p "${PARENT_DIR}"/root/server-api
+chmod 777 "${PARENT_DIR}"/root/server-api
 
 log "Start root server"
 docker compose -f "${PARENT_DIR}"/docker-compose.yaml up -d root-server
@@ -94,8 +189,8 @@ docker compose -f "${PARENT_DIR}"/docker-compose.yaml up -d root-agent
 # Creates registration entries for the nested servers
 # The intermediate CA lifetime of nestedA is set here, on the root side:
 # the root server signs nestedA's CA with this entry's X509-SVID TTL
-# (default 1h). 172800 s = 48 h (project assumption, report section 4.3).
-INTERMEDIATE_TTL=${INTERMEDIATE_TTL:-172800}
+# (default 1h). INTERMEDIATE_TTL comes from the profile (real 172800 s = 48 h,
+# x30 5760 s = 96 min).
 log "creating nestedA downstream registration entry (intermediate CA TTL ${INTERMEDIATE_TTL}s)..."
 docker compose -f "${PARENT_DIR}"/docker-compose.yaml exec -T root-server \
     /opt/spire/bin/spire-server entry create \
@@ -139,13 +234,21 @@ log "Starting nestedA-agent..."
 bash "${DIR}"/create-workload-registration-entries.sh
 
 # SMT revocation: smt-manager on the Leader, satnode1..7 on the members
-SAT_DIR="$(cd "${PARENT_DIR}/../../.." && pwd)/sat-revocation"
-log "Building SMT revocation binaries (${SAT_DIR})"
-( cd "${SAT_DIR}" && CGO_ENABLED=0 go build -o bin/ ./cmd/smt-manager ./cmd/satnode )
+# (binaries built at the start, before root-agent needs agent-supervisor)
 mkdir -p "${PARENT_DIR}"/smt "${PARENT_DIR}"/telemetry "${PARENT_DIR}"/smt-state
-chmod 777 "${PARENT_DIR}"/telemetry
+# one status directory per satellite, each mounted only into that satellite
+# (telemetry/agentN -> satnodeN, telemetry/leader -> smt-manager): a member
+# cannot write another satellite's report. 777: written by root (supervisor)
+# and uid 1001 (workload role) inside the container.
+chmod 755 "${PARENT_DIR}"/telemetry
+for d in leader agent1 agent2 agent3 agent4 agent5 agent6 agent7; do
+  mkdir -p "${PARENT_DIR}/telemetry/$d"
+  chmod 777 "${PARENT_DIR}/telemetry/$d"
+  rm -f "${PARENT_DIR}/telemetry/$d"/*.json
+done
+# status files of the old shared layout (telemetry/*.json) would be read as stale data
+rm -f "${PARENT_DIR}"/telemetry/agent*.json "${PARENT_DIR}"/telemetry/leader.json
 chmod 700 "${PARENT_DIR}"/smt-state
-rm -f "${PARENT_DIR}"/telemetry/*.json
 # new Leader key and CA: the saved tree of a previous deployment does not apply
 # (smt-manager would ignore it anyway, it is bound to the Leader key)
 rm -f "${PARENT_DIR}"/smt-state/*
@@ -153,7 +256,22 @@ rm -f "${PARENT_DIR}"/smt-state/*
 # trust bundle the Leader uses to verify registered SVIDs
 cp "${PARENT_DIR}"/nestedA/agent1/bootstrap.crt "${PARENT_DIR}"/smt/bundle.pem
 
+log "Starting root-ca-keeper (ground station: the root CA never cuts the intermediate CA short)..."
+docker compose -f "${PARENT_DIR}"/docker-compose.yaml up -d root-ca-keeper
+
 log "Starting smt-manager (Leader)..."
 docker compose -f "${PARENT_DIR}"/docker-compose.yaml up -d smt-manager
 log "Starting satnode1..7 (member satellites)..."
 docker compose -f "${PARENT_DIR}"/docker-compose.yaml up -d satnode1 satnode2 satnode3 satnode4 satnode5 satnode6 satnode7
+
+# the dashboard simulates the ground link with tc netem (sudo -n tc); without
+# passwordless sudo the simulation has no effect: warn, do not fail the deployment
+if ! sudo -n /usr/sbin/tc -V >/dev/null 2>&1; then
+  log "${red}warning: tc 沒有免密碼 sudo，儀表板的星地鏈路模擬不會生效" \
+      "（設定 /etc/sudoers.d/90-tc-netem，見 SPIFFE 開機手冊.md）${norm}"
+fi
+
+log "${green}deployed profile ${PROFILE_NAME}: root CA ${ROOT_CA_TTL}, root-agent ${ROOT_AGENT_TTL}," \
+    "intermediate CA ${NESTED_CA_TTL} (${INTERMEDIATE_TTL}s), member Agent-SVID ${NESTED_AGENT_TTL}," \
+    "workload SVID ${WORKLOAD_SVID_TTL}s," \
+    "root-ca-keeper -protect ${KEEPER_PROTECT}, time scale x${TIME_SCALE}${norm}"
