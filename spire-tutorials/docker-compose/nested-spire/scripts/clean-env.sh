@@ -22,8 +22,11 @@ PROFILE_NAME=""
 [ -f "${ENV_FILE}" ] || export KEEPER_PROTECT="${KEEPER_PROTECT:-0s}"
 
 # -v also removes the agents' data volumes: set-env.sh creates a new CA every
-# time, so Agent-SVIDs from a previous run must not be reused
-docker compose -f "${PARENT_DIR}"/docker-compose.yaml down -v
+# time, so Agent-SVIDs from a previous run must not be reused.
+# --profile nestedB: also the disabled nestedB services, if they were ever started.
+# --remove-orphans: also containers of services an older docker-compose.yaml had;
+# set-env.sh counts them (docker compose ps -a lists orphans) and would refuse to deploy.
+docker compose -f "${PARENT_DIR}"/docker-compose.yaml --profile nestedB down -v --remove-orphans
 # the Leader's saved tree belongs to this deployment's key and CA
 rm -f "${PARENT_DIR}"/smt-state/*
 
