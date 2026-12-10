@@ -108,7 +108,8 @@ box-shadow:0 8px 28px rgba(0,0,0,.35)}
 <div id="globe"></div>
 <div class="ov tl card">
   <h1>LEO Nested SPIRE 星地模擬・SMT 撤銷樹</h1>
-  <div id="pass">計算過境時間中……</div>
+  <!-- 過境狀態那一行（星地斷線中／下次過境…）不顯示；元素保留給 updatePass() 寫入 -->
+  <div id="pass" style="display:none">計算過境時間中……</div>
   <div id="linkline" style="font-size:13px;margin-top:2px">星地鏈路（實際網路）：—</div>
   <div id="modeline"></div>
   <div class="hint">點衛星：查看憑證、執行撤銷（點 leader 衛星可看撤銷樹）・雙擊衛星：放大跟隨，再雙擊或按 Esc 回到原視角</div>
@@ -119,7 +120,8 @@ box-shadow:0 8px 28px rgba(0,0,0,.35)}
     <label title="照福衛八號的過境時間，用 tc netem 控制星地封包遺失（不拔網路）"><input type="checkbox" id="autolink" checked>自動照過境切換</label>
     <button id="authbtn">服務身分驗證</button>
   </div>
-  <div class="card row"><span class="muted" id="updated">載入中……</span>
+  <!-- 「最後更新 hh:mm:ss」不顯示；元素保留給 render() 寫入 -->
+  <div class="card row"><span class="muted" id="updated" style="display:none">載入中……</span>
     <button id="evbtn" class="evbtn">事件紀錄<span id="evbadge" class="badge"></span></button></div>
 </div>
 <div class="ov tc" id="banner"></div>
@@ -818,6 +820,8 @@ function renderLink() {
   const btn = document.getElementById('linkbtn');
   btn.textContent = linkNeedsRestore() ? '恢復星地鏈路' : '切斷星地鏈路';
   btn.disabled = up == null;
+  // 手動切斷只在 1 倍速（real）頁面提供；其他倍速只在需要「恢復」時（之前切斷過、舊狀態）才出現
+  btn.style.display = scale === 1 || linkNeedsRestore() ? '' : 'none';
   const cb = document.getElementById('autolink');
   if (!autoBusy && ls.mode) cb.checked = on;
 }
