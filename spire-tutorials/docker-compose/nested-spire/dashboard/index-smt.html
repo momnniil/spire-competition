@@ -355,6 +355,29 @@ function syncClock(force) {
   } else if (Date.now() - lastSync >= 60000) lastSync = Date.now();
 }
 
+// 星地虛線要不要畫：進入可見範圍時立刻畫（網路還沒接通時先紅、接通後變綠）；
+// 離開時對稱處理：leader 外框還是綠色（linkState() === 'up'）就繼續畫綠色，外框變灰（虛線變紅）後再保留 GS_LINK_TAIL_MS 才消失。
+// 只有畫面時間就是現在時才等後端；預覽（拖動時間軸、改倍速）時只看軌道。
+const GS_LINK_TAIL_MS = 3000;
+let gsLinkShown = false, gsLinkTail = 0;
+function gsLinkVisible(t) {
+  let on = false;
+  if (S && satrec) {
+    if (visibleAt(simDate(t))) {
+      on = true; gsLinkTail = 0;
+    } else if (isLive() && gsLinkShown) {        // 剛離開範圍，畫面上還有虛線
+      if (linkState() === 'up') {
+        on = true; gsLinkTail = 0;               // 外框還是綠色：虛線維持綠色
+      } else {
+        if (!gsLinkTail) gsLinkTail = Date.now() + GS_LINK_TAIL_MS;
+        on = Date.now() < gsLinkTail;            // 已切斷：紅色停留一下再消失
+      }
+    }
+  }
+  gsLinkShown = on;
+  return on;
+}
+
 function buildScene() {
   const gsPos = Cesium.Cartesian3.fromDegrees(GS.lon, GS.lat, 0);
   const ER = 6371, H = 560;
@@ -403,16 +426,14 @@ function buildScene() {
     id: 'gs-link',
     polyline: {
       width: 2.5,
-      show: new Cesium.CallbackProperty(t => !!S && satrec && visibleAt(simDate(t)), false),
+      show: new Cesium.CallbackProperty(t => gsLinkVisible(t), false),
       positions: new Cesium.CallbackProperty(t => {
         const p = cart(simDate(t), 0);
         return p ? [gsPos, p] : [];
       }, false),
       material: new Cesium.PolylineDashMaterialProperty({
-        // 紅＝網路真的不通（手動切斷、遺失 100%、root-server 被拔離）；綠＝畫面時間就是現在，網路連通；藍＝預覽中的預測連線
-        color: new Cesium.CallbackProperty(() => cc(
-          S && (S.ground_link_up === 'detached' || (S.ground_link_up === 'cut' && isLive())) ? '#e24b4a'
-            : isLive() ? '#5dcaa5' : '#85b7eb'), false),
+        // 和 leader 衛星的外框一致（headConnStyle）：外框綠（星地連通）→ 虛線綠；外框灰（其他狀態）→ 虛線紅
+        color: new Cesium.CallbackProperty(() => cc(linkState() === 'up' ? '#5dcaa5' : '#e24b4a'), false),
         dashLength: 14
       })
     }
