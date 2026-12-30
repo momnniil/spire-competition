@@ -782,7 +782,7 @@ def reconnect_root_server():
 # 需要 VM 上 `vboxuser ALL=(root) NOPASSWD: /usr/sbin/tc`（/etc/sudoers.d/90-tc-netem）。
 # 只改星地鏈路（root-server <-> leader 衛星），衛星間鏈路 br-space 不動。
 # 以下是假設的鏈路模型（不是量測值），可以直接改數字：
-GS_LAT, GS_LON, GS_H = 24.78, 121.0, 0.05   # 地面站（與網頁相同），度、度、km
+GS_LAT, GS_LON, GS_H = 23.0, 120.2, 0.05   # 台南地面站（與網頁相同），度、度、km
 LINK_MIN_EL = 10.0        # 低於這個仰角視為不可見：遺失 LOSS_NOT_VISIBLE
 LINK_GOOD_EL = 60.0       # 仰角高於這裡遺失率最低
 LOSS_AT_MIN_EL = 15.0     # 仰角 10° 時的遺失率（%），往高仰角線性降到 LOSS_AT_GOOD_EL
